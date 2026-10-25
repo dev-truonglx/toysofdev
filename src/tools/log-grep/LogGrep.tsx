@@ -87,8 +87,8 @@ export const LogGrep: React.FC = () => {
   // New High-Performance Engine States
   const [fileHandle, setFileHandle] = useState<FileHandle | null>(null);
   const [indexProgress, setIndexProgress] = useState<IndexProgressEvent | null>(null);
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  const [_previewLines, setPreviewLines] = useState<FilterLineResult[]>([]);
+  const [, setCacheTick] = useState(0);
+  const [showRawPasteTextarea, setShowRawPasteTextarea] = useState(false);
   const [streamedMatches, setStreamedMatches] = useState<FilterLineResult[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [streamMatchesCount, setStreamMatchesCount] = useState(0);
@@ -133,13 +133,10 @@ export const LogGrep: React.FC = () => {
     }
   }, []);
 
-  // Keep currentFileIdRef in sync with fileHandle
+  // Keep currentFileIdRef in sync with fileHandle?.fileId
   useEffect(() => {
     currentFileIdRef.current = fileHandle?.fileId ?? null;
-    // Clear cache when file changes
-    lineCacheRef.current.clear();
-    pendingFetchRef.current.clear();
-  }, [fileHandle]);
+  }, [fileHandle?.fileId]);
 
   // Debounce search query to keep input responsive
   useEffect(() => {
@@ -394,15 +391,16 @@ export const LogGrep: React.FC = () => {
     overscan: 30,
   });
 
-  // Lazy-load lines when scrolling in preview mode
+  const virtualItems = rowVirtualizer.getVirtualItems();
+  const firstVirtualIdx = virtualItems[0]?.index ?? -1;
+  const lastVirtualIdx = virtualItems[virtualItems.length - 1]?.index ?? -1;
+
+  // Lazy-load lines when scrolling in preview mode (debounced to prevent IPC storm on fast scroll)
   useEffect(() => {
-    if (!isLazyPreviewMode || !fileHandle) return;
+    if (!isLazyPreviewMode || !fileHandle || firstVirtualIdx < 0 || lastVirtualIdx < 0) return;
 
-    const virtualItems = rowVirtualizer.getVirtualItems();
-    if (virtualItems.length === 0) return;
-
-    const firstLine = virtualItems[0].index + 1; // 1-indexed
-    const lastLine = virtualItems[virtualItems.length - 1].index + 1;
+    const firstLine = firstVirtualIdx + 1; // 1-indexed
+    const lastLine = lastVirtualIdx + 1;
 
     // Add buffer around viewport for smoother scrolling
     const bufferSize = 50;
@@ -429,8 +427,10 @@ export const LogGrep: React.FC = () => {
 
     if (rangesToFetch.length === 0) return;
 
-    // Fetch uncached ranges
-    const fetchLines = async () => {
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      if (cancelled) return;
+      let updated = false;
       for (const [start, end] of rangesToFetch) {
         const cacheKey = `${start}-${end}`;
         if (pendingFetchRef.current.has(cacheKey)) continue;
@@ -438,22 +438,27 @@ export const LogGrep: React.FC = () => {
 
         try {
           const lines = await getLinesViaTauri(fileHandle.fileId, start, end);
-          if (currentFileIdRef.current !== fileHandle.fileId) return;
+          if (cancelled || currentFileIdRef.current !== fileHandle.fileId) return;
 
           for (const line of lines) {
             lineCacheRef.current.set(line.lineNumber, line.content);
           }
           evictCache();
-          // Trigger re-render by updating a counter
-          setPreviewLines((prev) => [...prev]); // Force re-render
+          updated = true;
         } finally {
           pendingFetchRef.current.delete(cacheKey);
         }
       }
-    };
+      if (updated && !cancelled) {
+        setCacheTick((t) => t + 1);
+      }
+    }, 16);
 
-    fetchLines();
-  }, [isLazyPreviewMode, fileHandle, previewTotalLines, rowVirtualizer.getVirtualItems(), evictCache]);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [isLazyPreviewMode, fileHandle, previewTotalLines, firstVirtualIdx, lastVirtualIdx, evictCache]);
 
   // Handle jump to line
   const handleJumpToLine = (e: React.FormEvent) => {
@@ -607,17 +612,18 @@ export const LogGrep: React.FC = () => {
     setShowPresetDropdown(false);
   };
 
-  const handleCloseFile = () => {
+  const handleCloseFile = async () => {
     console.log(`%c[LogGrep:Frontend:FileClose]%c closing fileId=${currentFileIdRef.current}`, "color: #ef4444; font-weight: bold", "color: inherit");
     if (activeSearchIdRef.current) {
-      cancelSearchViaTauri(activeSearchIdRef.current);
+      await cancelSearchViaTauri(activeSearchIdRef.current);
       activeSearchIdRef.current = null;
     }
     lastCompletedSearchIdRef.current = null;
     if (currentFileIdRef.current) {
-      closeLogFileViaTauri(currentFileIdRef.current);
+      await closeLogFileViaTauri(currentFileIdRef.current);
       currentFileIdRef.current = null;
     }
+    latestIndexProgressRef.current.clear();
     setSelectedFilePath(null);
     setFileHandle(null);
     setLoadedFileName(null);
@@ -626,8 +632,15 @@ export const LogGrep: React.FC = () => {
     setStreamMatchesCount(0);
     setStreamTotalMs(0);
     setStreamError(null);
-    setPreviewLines([]);
+    setIsStreaming(false);
+    lineCacheRef.current.clear();
+    pendingFetchRef.current.clear();
+    setCacheTick((t) => t + 1);
     setCustomExpandedLines(new Set());
+    if (parentScrollRef.current) {
+      parentScrollRef.current.scrollTop = 0;
+    }
+    rowVirtualizer.scrollToOffset(0);
   };
 
   const handleReloadFile = async () => {
@@ -635,22 +648,23 @@ export const LogGrep: React.FC = () => {
     console.log(`%c[LogGrep:Frontend:FileReload]%c path=${selectedFilePath}`, "color: #f59e0b; font-weight: bold", "color: inherit");
     try {
       if (activeSearchIdRef.current) {
-        cancelSearchViaTauri(activeSearchIdRef.current);
+        await cancelSearchViaTauri(activeSearchIdRef.current);
         activeSearchIdRef.current = null;
       }
       lastCompletedSearchIdRef.current = null;
       if (currentFileIdRef.current) {
-        closeLogFileViaTauri(currentFileIdRef.current);
+        await closeLogFileViaTauri(currentFileIdRef.current);
         currentFileIdRef.current = null;
       }
 
-      setFileHandle(null);
+      setIsStreaming(false);
       setIndexProgress(null);
       setStreamedMatches([]);
       setStreamMatchesCount(0);
       setStreamTotalMs(0);
       setStreamError(null);
-      setPreviewLines([]);
+      lineCacheRef.current.clear();
+      pendingFetchRef.current.clear();
       setCustomExpandedLines(new Set());
 
       const handle = await openLogFileViaTauri(selectedFilePath);
@@ -667,23 +681,24 @@ export const LogGrep: React.FC = () => {
           totalLines: cachedProgress.totalLines,
           indexStatus: cachedProgress.status,
         } : handle;
+
+        const preview = await getLinesViaTauri(handle.fileId, 1, 500);
+        if (currentFileIdRef.current === handle.fileId) {
+          for (const l of preview) {
+            lineCacheRef.current.set(l.lineNumber, l.content);
+          }
+        }
+
         setFileHandle(actualHandle);
         if (cachedProgress) {
           setIndexProgress(cachedProgress);
         }
+        setCacheTick((t) => t + 1);
 
-        const preview = await getLinesViaTauri(handle.fileId, 1, 500);
-        if (currentFileIdRef.current === handle.fileId) {
-          setPreviewLines(
-            preview.map((l) => ({
-              lineNumber: l.lineNumber,
-              content: l.content,
-              isMatch: false,
-              isContext: false,
-              highlights: [],
-            })),
-          );
+        if (parentScrollRef.current) {
+          parentScrollRef.current.scrollTop = 0;
         }
+        rowVirtualizer.scrollToOffset(0);
       }
     } catch (err) {
       console.error("[LogGrep:Frontend:FileReload:Error]", err);
@@ -698,26 +713,24 @@ export const LogGrep: React.FC = () => {
           console.log(`%c[LogGrep:Frontend:FileOpen:Selected]%c path=${filePath}`, "color: #f59e0b; font-weight: bold", "color: inherit");
           // 1. Cancel previous search & close prior file in Rust
           if (activeSearchIdRef.current) {
-            cancelSearchViaTauri(activeSearchIdRef.current);
+            await cancelSearchViaTauri(activeSearchIdRef.current);
             activeSearchIdRef.current = null;
           }
           lastCompletedSearchIdRef.current = null;
           if (currentFileIdRef.current) {
-            closeLogFileViaTauri(currentFileIdRef.current);
+            await closeLogFileViaTauri(currentFileIdRef.current);
             currentFileIdRef.current = null;
           }
 
-          // 2. Clear UI states immediately
-          setSelectedFilePath(filePath);
-          const name = filePath.split("/").pop() || filePath.split("\\").pop() || filePath;
-          setLoadedFileName(name);
-          setFileHandle(null);
+          // 2. Clear UI states and caches
+          setIsStreaming(false);
           setIndexProgress(null);
           setStreamedMatches([]);
           setStreamMatchesCount(0);
           setStreamTotalMs(0);
           setStreamError(null);
-          setPreviewLines([]);
+          lineCacheRef.current.clear();
+          pendingFetchRef.current.clear();
           setCustomExpandedLines(new Set());
 
           // 3. Open file via Rust Mmap & start background index
@@ -735,27 +748,32 @@ export const LogGrep: React.FC = () => {
               totalLines: cachedProgress.totalLines,
               indexStatus: cachedProgress.status,
             } : handle;
+
+            // Fetch initial 500 lines for immediate preview directly into lineCacheRef
+            const preview = await getLinesViaTauri(handle.fileId, 1, 500);
+            if (currentFileIdRef.current === handle.fileId) {
+              for (const l of preview) {
+                lineCacheRef.current.set(l.lineNumber, l.content);
+              }
+            }
+
+            const name = filePath.split("/").pop() || filePath.split("\\").pop() || filePath;
+            setSelectedFilePath(filePath);
+            setLoadedFileName(name);
             setFileHandle(actualHandle);
             if (cachedProgress) {
               setIndexProgress(cachedProgress);
             }
+            setCacheTick((t) => t + 1);
 
-            // Fetch initial 500 lines for immediate preview
-            const preview = await getLinesViaTauri(handle.fileId, 1, 500);
-            if (currentFileIdRef.current === handle.fileId) {
-              setPreviewLines(
-                preview.map((l) => ({
-                  lineNumber: l.lineNumber,
-                  content: l.content,
-                  isMatch: false,
-                  isContext: false,
-                  highlights: [],
-                })),
-              );
+            if (parentScrollRef.current) {
+              parentScrollRef.current.scrollTop = 0;
             }
+            rowVirtualizer.scrollToOffset(0);
           }
           return;
         }
+        return;
       } catch (err) {
         console.error("[LogGrep:Frontend:FileOpen:Error]", err);
       }
@@ -1416,10 +1434,40 @@ export const LogGrep: React.FC = () => {
                         </button>
                       </div>
                     </div>
+                  ) : logText.length >= 500_000 && !showRawPasteTextarea ? (
+                    <div className="flex-1 min-h-0 p-4 flex flex-col justify-between bg-slate-50/50 dark:bg-slate-950/40 overflow-y-auto">
+                      <div className="space-y-3">
+                        <div className="flex items-center justify-between p-3 rounded-xl bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/60 text-xs text-amber-800 dark:text-amber-200">
+                          <div>
+                            <span className="font-semibold">
+                              Large Log Input ({formatFileSize(logText.length)} • {localFilterResult.totalSourceLines.toLocaleString()} lines)
+                            </span>
+                            <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-0.5">
+                              Raw textarea editing is paused to prevent browser layout freezes.
+                            </p>
+                          </div>
+                          <button
+                            onClick={() => setShowRawPasteTextarea(true)}
+                            className="px-2.5 py-1 rounded bg-white dark:bg-slate-800 border border-amber-300 dark:border-amber-700 text-[11px] font-semibold hover:bg-amber-100 dark:hover:bg-slate-700 transition-colors shrink-0"
+                          >
+                            Edit Raw
+                          </button>
+                        </div>
+                        <pre className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 font-mono text-[11px] text-slate-600 dark:text-slate-400 overflow-x-auto whitespace-pre-wrap break-all max-h-96">
+                          {logText.slice(0, 4000)}
+                          {"\n... [Previewing first 4 KB]"}
+                        </pre>
+                      </div>
+                    </div>
                   ) : (
                     <textarea
                       value={logText}
-                      onChange={(e) => setLogText(e.target.value)}
+                      onChange={(e) => {
+                        if (e.target.value.length < 500_000) {
+                          setShowRawPasteTextarea(false);
+                        }
+                        setLogText(e.target.value);
+                      }}
                       placeholder="Paste or drag & drop log text here..."
                       spellCheck={false}
                       className="flex-1 min-h-0 w-full p-3 font-mono text-xs leading-relaxed bg-transparent resize-none overflow-y-auto focus:outline-none text-slate-800 dark:text-slate-200"

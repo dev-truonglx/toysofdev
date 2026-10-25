@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   flattenJson,
   getAllCollapsiblePaths,
+  getAutoCollapsedPathsForLargeJson,
   searchKeysInJson,
 } from "../../../components/common/JsonFoldableViewer";
 
@@ -185,6 +186,27 @@ describe("JsonFoldableViewer Logic", () => {
       const linesNull = flattenJson(null, new Set());
       expect(linesNull.length).toBe(1);
       expect(linesNull[0].valueType).toBe("null");
+    });
+
+    it("handles >75,000 array items iteratively without RangeError stack overflow", () => {
+      const hugeArray = Array.from({ length: 75000 }, (_, i) => i);
+      const lines = flattenJson(hugeArray, new Set());
+      // 75,000 items + opening '[' + closing ']'
+      expect(lines.length).toBe(75002);
+      expect(lines[0].prefix).toBe("[");
+      expect(lines[lines.length - 1].prefix).toBe("]");
+    });
+
+    it("auto-collapses deep nodes on large JSON payloads", () => {
+      const largeNested = {
+        records: Array.from({ length: 200 }, (_, i) => ({
+          id: i,
+          details: { a: 1, b: 2, c: 3 },
+        })),
+      };
+      const autoCollapsed = getAutoCollapsedPathsForLargeJson(largeNested, 2, 100);
+      expect(autoCollapsed.size).toBeGreaterThan(0);
+      expect(autoCollapsed.has("$.records[0]")).toBe(true);
     });
   });
 });

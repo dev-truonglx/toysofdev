@@ -273,11 +273,27 @@ impl FileRegistry {
         files.get(file_id).cloned()
     }
 
+    #[allow(dead_code)]
     pub fn cancel_all_indexing_and_searches(&self) {
         // Cancel all indexing tasks
         let files = self.files.read().unwrap();
         for state in files.values() {
             state.cancel_index.store(true, Ordering::Relaxed);
+        }
+        // Cancel all active searches
+        let searches = self.active_searches.read().unwrap();
+        for token in searches.values() {
+            token.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn cancel_indexing_and_searches_except(&self, current_path: &str) {
+        // Cancel indexing on all other files
+        let files = self.files.read().unwrap();
+        for state in files.values() {
+            if state.file_path != current_path {
+                state.cancel_index.store(true, Ordering::Relaxed);
+            }
         }
         // Cancel all active searches
         let searches = self.active_searches.read().unwrap();
@@ -471,12 +487,13 @@ fn run_background_indexing(app: AppHandle, state: Arc<LogFileState>) {
     }
 
     // Merge parallel results into a single sorted line-offset vector.
-    // This is a simple sequential concatenation since chunks are ordered.
+    // Consume chunk_offsets progressively so chunk memory is freed as we merge.
     let total_newlines: usize = chunk_offsets.iter().map(|v| v.len()).sum();
     let mut all_offsets: Vec<u64> = Vec::with_capacity(total_newlines + 1);
     all_offsets.push(0); // Line 1 starts at byte 0
-    for chunk_off in &chunk_offsets {
-        all_offsets.extend_from_slice(chunk_off);
+    for mut chunk_off in chunk_offsets {
+        all_offsets.append(&mut chunk_off);
+        drop(chunk_off);
     }
     let total_lines = all_offsets.len(); // Number of lines = number of offsets
 
@@ -486,39 +503,22 @@ fn run_background_indexing(app: AppHandle, state: Arc<LogFileState>) {
         phase1_ms, total_lines, chunk_boundaries.len()
     );
 
-    // Emit progress: Phase 1 done (line offsets ready = ~50% of work)
-    let _ = app.emit(
-        "index-progress",
-        IndexProgressEvent {
-            file_id: file_id.clone(),
-            percent: 50.0,
-            total_lines,
-            status: IndexStatus::Indexing,
-        },
-    );
-
-    // Store line offsets — search and get_lines can start using them now
-    *state.line_offsets.write().unwrap() = all_offsets;
-
     if state.cancel_index.load(Ordering::Relaxed) {
         eprintln!("[LogGrep:Rust:Index:Cancelled] File: {}", state.file_path);
         return;
     }
 
     // ─── Phase 2: Parallel bloom-filter construction ─────────────────
-    // Divide file into 8 MB blocks aligned to line boundaries, then build
-    // trigram bloom filters for each block in parallel.
+    // Compute block boundaries directly from `&all_offsets` BEFORE moving
+    // `all_offsets` into `state.line_offsets` to avoid cloning a multi-hundred-MB vector.
     let phase2_start = Instant::now();
-    let line_offsets_snapshot = state.line_offsets.read().unwrap().clone();
-
-    // Compute block boundaries (aligned to line boundaries using offsets)
     let mut block_defs: Vec<(usize, usize, usize, usize, usize)> = Vec::new(); // (idx, start_byte, end_byte, start_line, end_line)
     {
         let mut block_start_byte: usize = 0;
         let mut block_start_line: usize = 1;
         let mut block_idx: usize = 0;
 
-        for (line_idx, &offset) in line_offsets_snapshot.iter().enumerate().skip(1) {
+        for (line_idx, &offset) in all_offsets.iter().enumerate().skip(1) {
             let byte_pos = offset as usize;
             if byte_pos - block_start_byte >= BLOCK_TARGET_SIZE {
                 // End this block at the current line boundary
@@ -535,6 +535,20 @@ fn run_background_indexing(app: AppHandle, state: Arc<LogFileState>) {
             block_defs.push((block_idx, block_start_byte, file_len, block_start_line, total_lines));
         }
     }
+
+    // Store line offsets — search and get_lines can start using them now (zero clone)
+    *state.line_offsets.write().unwrap() = all_offsets;
+
+    // Emit progress: Phase 1 done (line offsets ready = ~50% of work)
+    let _ = app.emit(
+        "index-progress",
+        IndexProgressEvent {
+            file_id: file_id.clone(),
+            percent: 50.0,
+            total_lines,
+            status: IndexStatus::Indexing,
+        },
+    );
 
     if state.cancel_index.load(Ordering::Relaxed) {
         eprintln!("[LogGrep:Rust:Index:Cancelled] File: {}", state.file_path);
@@ -627,7 +641,7 @@ pub fn open_log_file(app: AppHandle, path: String) -> Result<FileHandle, String>
 
     // 1. Crucial: Cancel background indexing and active searches on ALL other files
     // so switching files immediately frees CPU and stops stale events.
-    registry.cancel_all_indexing_and_searches();
+    registry.cancel_indexing_and_searches_except(&path);
 
     let file = File::open(&path).map_err(|e| format!("Cannot open file '{}': {}", path, e))?;
     let metadata = file
@@ -636,14 +650,13 @@ pub fn open_log_file(app: AppHandle, path: String) -> Result<FileHandle, String>
     let file_len = metadata.len();
     let mtime = metadata.modified().ok();
 
-    // 2. Check if this exact file is already indexed and unchanged (same length, same mtime, ready, not cancelled)
+    // 2. Check if this exact file is already indexed and unchanged (same length, same mtime, ready)
     if let Some(existing) = registry.find_by_path(&path) {
         let same_len = existing.file_len == file_len;
         let same_mtime = existing.mtime == mtime;
         let is_ready = *existing.index_status.read().unwrap() == IndexStatus::Ready;
-        let is_cancelled = existing.cancel_index.load(Ordering::Relaxed);
 
-        if same_len && same_mtime && is_ready && !is_cancelled {
+        if same_len && same_mtime && is_ready {
             let total_lines = existing.line_offsets.read().unwrap().len();
             return Ok(FileHandle {
                 file_id: existing.file_id.clone(),
@@ -654,7 +667,7 @@ pub fn open_log_file(app: AppHandle, path: String) -> Result<FileHandle, String>
             });
         }
 
-        // File was modified, reopened, or indexing was previously cancelled. Evict old state.
+        // File was modified, reopened, or indexing was previously incomplete/cancelled. Evict old state.
         existing.cancel_index.store(true, Ordering::Relaxed);
         registry.close_file(&existing.file_id);
     }
@@ -674,13 +687,32 @@ pub fn open_log_file(app: AppHandle, path: String) -> Result<FileHandle, String>
     let mmap = unsafe { Mmap::map(&file) }
         .map_err(|e| format!("Failed to mmap file '{}': {}", path, e))?;
 
+    // Pre-scan the first 256 KB (~1,000 lines) in <0.1ms so that large files (>16MB)
+    // immediately have valid line offsets for the initial viewport preview before
+    // background indexing finishes.
+    let mut initial_offsets = Vec::with_capacity(1024);
+    initial_offsets.push(0u64);
+    if file_len > 16 * 1024 * 1024 {
+        let preview_len = (file_len as usize).min(256 * 1024);
+        for pos in memchr_iter(b'\n', &mmap[..preview_len]) {
+            let next_start = pos + 1;
+            if next_start < file_len as usize {
+                initial_offsets.push(next_start as u64);
+                if initial_offsets.len() >= 1000 {
+                    break;
+                }
+            }
+        }
+    }
+    let initial_preview_lines = initial_offsets.len();
+
     let state = Arc::new(LogFileState {
         file_id: file_id.clone(),
         file_path: path.clone(),
         file_len,
         mtime,
         mmap: Arc::new(mmap),
-        line_offsets: Arc::new(RwLock::new(vec![0])),
+        line_offsets: Arc::new(RwLock::new(initial_offsets)),
         blocks: Arc::new(RwLock::new(Vec::new())),
         index_status: Arc::new(RwLock::new(IndexStatus::Indexing)),
         cancel_index: Arc::new(AtomicBool::new(false)),
@@ -715,7 +747,7 @@ pub fn open_log_file(app: AppHandle, path: String) -> Result<FileHandle, String>
             file_path: path,
             file_size: file_len,
             index_status: IndexStatus::Indexing,
-            total_lines: 0,
+            total_lines: initial_preview_lines,
         })
     }
 }
@@ -1236,7 +1268,9 @@ pub fn get_lines(
     let end_offset = if clamped_end < total_lines {
         line_offsets[clamped_end] as usize
     } else {
-        state.file_len as usize
+        let last_line_start = line_offsets[clamped_end - 1] as usize;
+        // Cap single-line tail scan to 4 MB so partial indexing or huge single-line files never scan gigabytes in get_lines
+        last_line_start.saturating_add(4 * 1024 * 1024).min(state.file_len as usize)
     };
 
     if start_offset >= state.file_len as usize || start_offset >= end_offset {
@@ -2263,5 +2297,73 @@ mod tests {
 
         let _ = std::fs::remove_file(&temp_file_1);
         let _ = std::fs::remove_file(&temp_file_2);
+    }
+
+    #[test]
+    fn test_switch_between_files_and_get_lines() {
+        let registry = FileRegistry::global();
+
+        let temp_dir = std::env::temp_dir();
+        let file_1_path = temp_dir.join("test_switch_file_1.log");
+        let file_2_path = temp_dir.join("test_switch_file_2.log");
+
+        std::fs::write(&file_1_path, "file1 line1\nfile1 line2\nfile1 line3\n").unwrap();
+        std::fs::write(&file_2_path, "file2 lineA\nfile2 lineB\nfile2 lineC\n").unwrap();
+
+        let f1 = File::open(&file_1_path).unwrap();
+        let mmap1 = Arc::new(unsafe { memmap2::Mmap::map(&f1).unwrap() });
+        let state_1 = Arc::new(LogFileState {
+            file_id: "switch_id_1".to_string(),
+            file_path: file_1_path.to_str().unwrap().to_string(),
+            file_len: mmap1.len() as u64,
+            mtime: None,
+            mmap: mmap1,
+            line_offsets: Arc::new(RwLock::new(vec![0, 12, 24])),
+            blocks: Arc::new(RwLock::new(Vec::new())),
+            index_status: Arc::new(RwLock::new(IndexStatus::Ready)),
+            cancel_index: Arc::new(AtomicBool::new(false)),
+        });
+        registry.insert_file(state_1);
+
+        // Fetch lines for file 1
+        let lines_f1 = get_lines("switch_id_1".to_string(), 1, 3).unwrap();
+        assert_eq!(lines_f1.len(), 3);
+        assert_eq!(lines_f1[0].content, "file1 line1");
+
+        // Now simulate user switching to file 2:
+        registry.cancel_indexing_and_searches_except(file_2_path.to_str().unwrap());
+
+        let f2 = File::open(&file_2_path).unwrap();
+        let mmap2 = Arc::new(unsafe { memmap2::Mmap::map(&f2).unwrap() });
+        let state_2 = Arc::new(LogFileState {
+            file_id: "switch_id_2".to_string(),
+            file_path: file_2_path.to_str().unwrap().to_string(),
+            file_len: mmap2.len() as u64,
+            mtime: None,
+            mmap: mmap2,
+            line_offsets: Arc::new(RwLock::new(vec![0, 12, 24])),
+            blocks: Arc::new(RwLock::new(Vec::new())),
+            index_status: Arc::new(RwLock::new(IndexStatus::Ready)),
+            cancel_index: Arc::new(AtomicBool::new(false)),
+        });
+        registry.insert_file(state_2);
+
+        // Fetch lines for file 2
+        let lines_f2 = get_lines("switch_id_2".to_string(), 1, 3).unwrap();
+        assert_eq!(lines_f2.len(), 3);
+        assert_eq!(lines_f2[0].content, "file2 lineA");
+
+        // Close file 1, file 2 must remain functional
+        registry.close_file("switch_id_1");
+        assert!(registry.get_file("switch_id_1").is_none());
+        assert!(registry.get_file("switch_id_2").is_some());
+
+        let lines_f2_again = get_lines("switch_id_2".to_string(), 1, 2).unwrap();
+        assert_eq!(lines_f2_again.len(), 2);
+        assert_eq!(lines_f2_again[1].content, "file2 lineB");
+
+        registry.close_file("switch_id_2");
+        let _ = std::fs::remove_file(&file_1_path);
+        let _ = std::fs::remove_file(&file_2_path);
     }
 }

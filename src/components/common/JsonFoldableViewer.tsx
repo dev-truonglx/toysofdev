@@ -49,24 +49,103 @@ export interface KeyMatch {
 
 /**
  * Collect all paths in JSON that represent objects or arrays (can be folded).
+ * Uses an explicit stack to prevent call stack overflow on deeply nested JSON.
  */
 export function getAllCollapsiblePaths(val: unknown, current = "$", acc: string[] = []): string[] {
-  if (val !== null && typeof val === "object") {
-    acc.push(current);
-    if (Array.isArray(val)) {
-      val.forEach((item, i) => getAllCollapsiblePaths(item, `${current}[${i}]`, acc));
-    } else {
-      Object.entries(val as Record<string, unknown>).forEach(([k, v]) => {
-        getAllCollapsiblePaths(v, `${current}.${k}`, acc);
-      });
+  if (val === null || typeof val !== "object") return acc;
+
+  const stack: { node: unknown; path: string }[] = [{ node: val, path: current }];
+
+  while (stack.length > 0) {
+    const { node, path } = stack.pop()!;
+    if (node !== null && typeof node === "object") {
+      acc.push(path);
+      if (Array.isArray(node)) {
+        for (let i = node.length - 1; i >= 0; i--) {
+          const item = node[i];
+          if (item !== null && typeof item === "object") {
+            stack.push({ node: item, path: `${path}[${i}]` });
+          }
+        }
+      } else {
+        const record = node as Record<string, unknown>;
+        const keys = Object.keys(record);
+        for (let i = keys.length - 1; i >= 0; i--) {
+          const k = keys[i];
+          const v = record[k];
+          if (v !== null && typeof v === "object") {
+            stack.push({ node: v, path: `${path}.${k}` });
+          }
+        }
+      }
     }
   }
   return acc;
 }
 
 /**
+ * Collect collapsible paths at or beyond `minDepth` when total node count exceeds `thresholdNodes`.
+ * Used to auto-collapse deep subtrees when loading massive JSON payloads.
+ */
+export function getAutoCollapsedPathsForLargeJson(
+  val: unknown,
+  minDepth = 2,
+  thresholdNodes = 15000,
+): Set<string> {
+  if (val === null || typeof val !== "object") return new Set();
+
+  const deepPaths: string[] = [];
+  let visitedCount = 0;
+  const stack: { node: unknown; path: string; depth: number }[] = [
+    { node: val, path: "$", depth: 0 },
+  ];
+
+  while (stack.length > 0) {
+    const { node, path, depth } = stack.pop()!;
+    visitedCount++;
+    if (node !== null && typeof node === "object") {
+      if (Array.isArray(node)) {
+        if (node.length > 0 && depth >= minDepth) {
+          deepPaths.push(path);
+        }
+        // Only traverse deeper if below minDepth or while counting up to thresholdNodes
+        if (depth < minDepth || visitedCount <= thresholdNodes) {
+          for (let i = node.length - 1; i >= 0; i--) {
+            const item = node[i];
+            if (item !== null && typeof item === "object") {
+              stack.push({ node: item, path: `${path}[${i}]`, depth: depth + 1 });
+            } else {
+              visitedCount++;
+            }
+          }
+        }
+      } else {
+        const record = node as Record<string, unknown>;
+        const keys = Object.keys(record);
+        if (keys.length > 0 && depth >= minDepth) {
+          deepPaths.push(path);
+        }
+        if (depth < minDepth || visitedCount <= thresholdNodes) {
+          for (let i = keys.length - 1; i >= 0; i--) {
+            const k = keys[i];
+            const v = record[k];
+            if (v !== null && typeof v === "object") {
+              stack.push({ node: v, path: `${path}.${k}`, depth: depth + 1 });
+            } else {
+              visitedCount++;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return visitedCount > thresholdNodes ? new Set(deepPaths) : new Set();
+}
+
+/**
  * Search all object keys matching the query string.
- * Optimized with maxMatches to prevent hanging when querying massive JSON structures.
+ * Optimized with maxMatches and a shared mutable ancestor stack to avoid array cloning on every node.
  */
 export function searchKeysInJson(
   val: unknown,
@@ -77,38 +156,75 @@ export function searchKeysInJson(
   maxMatches = 1000,
 ): KeyMatch[] {
   if (!searchQuery || val === null || typeof val !== "object") return results;
-  if (results.length >= maxMatches) return results;
-
   const q = searchQuery.toLowerCase().trim();
-  const nextAncestors = [...currentAncestors, currentPath];
+  if (!q) return results;
 
-  if (Array.isArray(val)) {
-    for (let idx = 0; idx < val.length; idx++) {
-      if (results.length >= maxMatches) break;
-      searchKeysInJson(val[idx], q, `${currentPath}[${idx}]`, nextAncestors, results, maxMatches);
-    }
-  } else {
-    const entries = Object.entries(val as Record<string, unknown>);
-    for (const [k, v] of entries) {
-      if (results.length >= maxMatches) break;
-      const propPath = `${currentPath}.${k}`;
-      if (k.toLowerCase().includes(q)) {
-        results.push({
-          path: propPath,
-          key: k,
-          value: v,
-          ancestorPaths: nextAncestors,
-        });
+  const ancestorStack = [...currentAncestors];
+
+  function walk(node: unknown, path: string) {
+    if (node === null || typeof node !== "object" || results.length >= maxMatches) return;
+
+    ancestorStack.push(path);
+
+    if (Array.isArray(node)) {
+      for (let idx = 0; idx < node.length; idx++) {
+        if (results.length >= maxMatches) break;
+        const item = node[idx];
+        if (item !== null && typeof item === "object") {
+          walk(item, `${path}[${idx}]`);
+        }
       }
-      searchKeysInJson(v, q, propPath, nextAncestors, results, maxMatches);
+    } else {
+      const record = node as Record<string, unknown>;
+      const keys = Object.keys(record);
+      for (let i = 0; i < keys.length; i++) {
+        if (results.length >= maxMatches) break;
+        const k = keys[i];
+        const v = record[k];
+        const propPath = `${path}.${k}`;
+        if (k.toLowerCase().includes(q)) {
+          results.push({
+            path: propPath,
+            key: k,
+            value: v,
+            ancestorPaths: ancestorStack.slice(),
+          });
+        }
+        if (v !== null && typeof v === "object") {
+          walk(v, propPath);
+        }
+      }
     }
+
+    ancestorStack.pop();
   }
 
+  walk(val, currentPath);
   return results;
 }
 
+type FlattenStackFrame =
+  | {
+      isClose: true;
+      id: string;
+      depth: number;
+      path: string;
+      prefix: "}" | "]";
+      suffix: string;
+    }
+  | {
+      isClose: false;
+      val: unknown;
+      keyPath: string;
+      depth: number;
+      keyName?: string;
+      isLast: boolean;
+    };
+
 /**
  * Flatten a JSON structure into an array of visible lines taking folding into account.
+ * Iterative stack-based implementation: zero recursion, immune to call-stack overflow
+ * on huge arrays/objects (> 65k items) and deeply nested structures.
  */
 export function flattenJson(
   val: unknown,
@@ -121,175 +237,195 @@ export function flattenJson(
 ): JsonLine[] {
   const lines: JsonLine[] = [];
 
-  // Helper for counts
+  const keysTemplate = t?.ui?.keysCount;
+  const itemsTemplate = t?.ui?.itemsCount;
   const formatKeysCount = (n: number) =>
-    t?.ui?.keysCount ? t.ui.keysCount.replace("{count}", String(n)) : `${n} keys`;
+    keysTemplate ? keysTemplate.replace("{count}", String(n)) : `${n} keys`;
   const formatItemsCount = (n: number) =>
-    t?.ui?.itemsCount ? t.ui.itemsCount.replace("{count}", String(n)) : `${n} items`;
+    itemsTemplate ? itemsTemplate.replace("{count}", String(n)) : `${n} items`;
 
-  // Object
-  if (val !== null && typeof val === "object" && !Array.isArray(val)) {
-    const keys = Object.keys(val as Record<string, unknown>);
-    if (keys.length === 0) {
+  const stack: FlattenStackFrame[] = [
+    {
+      isClose: false,
+      val,
+      keyPath,
+      depth,
+      keyName,
+      isLast,
+    },
+  ];
+
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+
+    if (frame.isClose) {
       lines.push({
-        id: keyPath,
-        depth,
-        path: keyPath,
+        id: frame.id,
+        depth: frame.depth,
+        path: frame.path,
         canFold: false,
         isFolded: false,
-        key: keyName,
-        prefix: "{}",
-        suffix: isLast ? "" : ",",
+        prefix: frame.prefix,
+        suffix: frame.suffix,
+        isClosingBracket: true,
       });
-      return lines;
+      continue;
     }
 
-    const isFolded = collapsedPaths.has(keyPath);
+    const { val: curVal, keyPath: curPath, depth: curDepth, keyName: curKey, isLast: curIsLast } = frame;
+    const suffix = curIsLast ? "" : ",";
 
-    if (isFolded) {
+    // Object
+    if (curVal !== null && typeof curVal === "object" && !Array.isArray(curVal)) {
+      const record = curVal as Record<string, unknown>;
+      const keys = Object.keys(record);
+      if (keys.length === 0) {
+        lines.push({
+          id: curPath,
+          depth: curDepth,
+          path: curPath,
+          canFold: false,
+          isFolded: false,
+          key: curKey,
+          prefix: "{}",
+          suffix,
+        });
+        continue;
+      }
+
+      if (collapsedPaths.has(curPath)) {
+        lines.push({
+          id: curPath,
+          depth: curDepth,
+          path: curPath,
+          canFold: true,
+          isFolded: true,
+          key: curKey,
+          collapsedSummary: `{ ${formatKeysCount(keys.length)} }`,
+          suffix,
+        });
+        continue;
+      }
+
+      // Opening line
       lines.push({
-        id: keyPath,
-        depth,
-        path: keyPath,
+        id: curPath,
+        depth: curDepth,
+        path: curPath,
         canFold: true,
-        isFolded: true,
-        key: keyName,
-        collapsedSummary: `{ ${formatKeysCount(keys.length)} }`,
-        suffix: isLast ? "" : ",",
-      });
-      return lines;
-    }
-
-    // Opening line
-    lines.push({
-      id: keyPath,
-      depth,
-      path: keyPath,
-      canFold: true,
-      isFolded: false,
-      key: keyName,
-      prefix: "{",
-    });
-
-    // Children
-    keys.forEach((k, idx) => {
-      const childVal = (val as Record<string, unknown>)[k];
-      const childPath = `${keyPath}.${k}`;
-      const childIsLast = idx === keys.length - 1;
-      const childLines = flattenJson(
-        childVal,
-        collapsedPaths,
-        childPath,
-        depth + 1,
-        k,
-        childIsLast,
-        t,
-      );
-      lines.push(...childLines);
-    });
-
-    // Closing line
-    lines.push({
-      id: `${keyPath}:close`,
-      depth,
-      path: keyPath,
-      canFold: false,
-      isFolded: false,
-      prefix: "}",
-      suffix: isLast ? "" : ",",
-      isClosingBracket: true,
-    });
-
-    return lines;
-  }
-
-  // Array
-  if (Array.isArray(val)) {
-    if (val.length === 0) {
-      lines.push({
-        id: keyPath,
-        depth,
-        path: keyPath,
-        canFold: false,
         isFolded: false,
-        key: keyName,
-        prefix: "[]",
-        suffix: isLast ? "" : ",",
+        key: curKey,
+        prefix: "{",
       });
-      return lines;
+
+      // Push closing line frame first (popped after all children)
+      stack.push({
+        isClose: true,
+        id: `${curPath}:close`,
+        depth: curDepth,
+        path: curPath,
+        prefix: "}",
+        suffix,
+      });
+
+      // Push children in reverse order so they are popped in forward order
+      const nextDepth = curDepth + 1;
+      const lastIdx = keys.length - 1;
+      for (let idx = lastIdx; idx >= 0; idx--) {
+        const k = keys[idx];
+        stack.push({
+          isClose: false,
+          val: record[k],
+          keyPath: `${curPath}.${k}`,
+          depth: nextDepth,
+          keyName: k,
+          isLast: idx === lastIdx,
+        });
+      }
+      continue;
     }
 
-    const isFolded = collapsedPaths.has(keyPath);
+    // Array
+    if (Array.isArray(curVal)) {
+      if (curVal.length === 0) {
+        lines.push({
+          id: curPath,
+          depth: curDepth,
+          path: curPath,
+          canFold: false,
+          isFolded: false,
+          key: curKey,
+          prefix: "[]",
+          suffix,
+        });
+        continue;
+      }
 
-    if (isFolded) {
+      if (collapsedPaths.has(curPath)) {
+        lines.push({
+          id: curPath,
+          depth: curDepth,
+          path: curPath,
+          canFold: true,
+          isFolded: true,
+          key: curKey,
+          collapsedSummary: `[ ${formatItemsCount(curVal.length)} ]`,
+          suffix,
+        });
+        continue;
+      }
+
+      // Opening line
       lines.push({
-        id: keyPath,
-        depth,
-        path: keyPath,
+        id: curPath,
+        depth: curDepth,
+        path: curPath,
         canFold: true,
-        isFolded: true,
-        key: keyName,
-        collapsedSummary: `[ ${formatItemsCount(val.length)} ]`,
-        suffix: isLast ? "" : ",",
+        isFolded: false,
+        key: curKey,
+        prefix: "[",
       });
-      return lines;
+
+      // Push closing line frame first
+      stack.push({
+        isClose: true,
+        id: `${curPath}:close`,
+        depth: curDepth,
+        path: curPath,
+        prefix: "]",
+        suffix,
+      });
+
+      // Push items in reverse order
+      const nextDepth = curDepth + 1;
+      const lastIdx = curVal.length - 1;
+      for (let idx = lastIdx; idx >= 0; idx--) {
+        stack.push({
+          isClose: false,
+          val: curVal[idx],
+          keyPath: `${curPath}[${idx}]`,
+          depth: nextDepth,
+          keyName: undefined,
+          isLast: idx === lastIdx,
+        });
+      }
+      continue;
     }
 
-    // Opening line
+    // Primitives: string, number, boolean, null
+    const valueType = curVal === null ? "null" : (typeof curVal as "string" | "number" | "boolean");
     lines.push({
-      id: keyPath,
-      depth,
-      path: keyPath,
-      canFold: true,
-      isFolded: false,
-      key: keyName,
-      prefix: "[",
-    });
-
-    // Items
-    val.forEach((item, idx) => {
-      const childPath = `${keyPath}[${idx}]`;
-      const childIsLast = idx === val.length - 1;
-      const childLines = flattenJson(
-        item,
-        collapsedPaths,
-        childPath,
-        depth + 1,
-        undefined,
-        childIsLast,
-        t,
-      );
-      lines.push(...childLines);
-    });
-
-    // Closing line
-    lines.push({
-      id: `${keyPath}:close`,
-      depth,
-      path: keyPath,
+      id: curPath,
+      depth: curDepth,
+      path: curPath,
       canFold: false,
       isFolded: false,
-      prefix: "]",
-      suffix: isLast ? "" : ",",
-      isClosingBracket: true,
+      key: curKey,
+      valueType,
+      primitiveValue: curVal,
+      suffix,
     });
-
-    return lines;
   }
-
-  // Primitives: string, number, boolean, null
-  const valueType = val === null ? "null" : (typeof val as "string" | "number" | "boolean");
-  lines.push({
-    id: keyPath,
-    depth,
-    path: keyPath,
-    canFold: false,
-    isFolded: false,
-    key: keyName,
-    valueType,
-    primitiveValue: val,
-    suffix: isLast ? "" : ",",
-  });
 
   return lines;
 }
@@ -558,7 +694,19 @@ export const JsonFoldableViewer: React.FC<JsonFoldableViewerProps> = ({
   const [displayCount, setDisplayCount] = useState(40);
 
   const containerRef = useRef<HTMLDivElement>(null);
+  const rawContainerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  // Auto-collapse deep nodes (depth >= 2) when loading a massive JSON (> 15,000 nodes)
+  // so initial render is instantaneous instead of flattening hundreds of thousands of lines.
+  useEffect(() => {
+    if (data !== undefined && typeof data === "object" && data !== null) {
+      const autoCollapsed = getAutoCollapsedPathsForLargeJson(data, 2, 15000);
+      setCollapsedPaths(autoCollapsed);
+    } else {
+      setCollapsedPaths(new Set());
+    }
+  }, [data]);
 
   // Debounce search input by 280ms
   useEffect(() => {
@@ -616,6 +764,21 @@ export const JsonFoldableViewer: React.FC<JsonFoldableViewerProps> = ({
     getScrollElement: () => containerRef.current,
     estimateSize: () => 24,
     overscan: 25,
+  });
+
+  // Lazily split rawText for virtualized Raw View when rawText is multi-line & large
+  const rawLines = useMemo(() => {
+    if (viewMode !== "raw" || !rawText || rawText.length < 50000 || !rawText.includes("\n")) {
+      return null;
+    }
+    return rawText.split("\n");
+  }, [viewMode, rawText]);
+
+  const rawVirtualizer = useVirtualizer({
+    count: rawLines ? rawLines.length : 0,
+    getScrollElement: () => rawContainerRef.current,
+    estimateSize: () => 20,
+    overscan: 30,
   });
 
   // Scroll active match into view in full tree mode via virtualizer scrollToIndex
@@ -888,9 +1051,42 @@ export const JsonFoldableViewer: React.FC<JsonFoldableViewerProps> = ({
 
       {/* Main Body */}
       {viewMode === "raw" ? (
-        <div className="flex-1 w-full overflow-auto p-4 font-mono text-xs leading-relaxed text-slate-800 dark:text-slate-200 select-text">
-          <pre className="whitespace-pre-wrap break-all">{rawText}</pre>
-        </div>
+        rawLines ? (
+          <div
+            ref={rawContainerRef}
+            className="flex-1 w-full overflow-auto py-2 px-4 font-mono text-xs leading-5 text-slate-800 dark:text-slate-200 select-text"
+          >
+            <div
+              style={{
+                height: `${rawVirtualizer.getTotalSize()}px`,
+                width: "100%",
+                minWidth: "max-content",
+                position: "relative",
+              }}
+            >
+              {rawVirtualizer.getVirtualItems().map((vRow) => (
+                <div
+                  key={vRow.index}
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    width: "100%",
+                    height: `${vRow.size}px`,
+                    transform: `translateY(${vRow.start}px)`,
+                  }}
+                  className="whitespace-pre"
+                >
+                  {rawLines[vRow.index]}
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className="flex-1 w-full overflow-auto p-4 font-mono text-xs leading-relaxed text-slate-800 dark:text-slate-200 select-text">
+            <pre className="whitespace-pre-wrap break-all">{rawText}</pre>
+          </div>
+        )
       ) : isSearchActive && filterOnly ? (
         /* Filtered Search Results: Shows ONLY matching Key and Data */
         <div className="flex-1 w-full overflow-auto p-3 space-y-3 font-mono text-xs select-text">

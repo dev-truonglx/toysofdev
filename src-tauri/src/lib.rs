@@ -19,6 +19,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             diff::compute_text_diff,
             diff::read_file_for_diff,
+            diff::pick_folder_for_diff,
+            diff::scan_folder_for_diff,
             log_grep::grep_log_file,
             log_grep::grep_log_content,
             log_grep::pick_log_file,

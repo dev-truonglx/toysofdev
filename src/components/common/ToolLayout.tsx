@@ -1,7 +1,17 @@
-import React, { useState } from "react";
+import React, { useState, useMemo } from "react";
 import { Star, Copy, Check, Trash2, Clipboard, AlertCircle, LucideIcon, Code2 } from "lucide-react";
 import { useAppStore } from "../../store/useAppStore";
 import { useTranslation } from "../../i18n";
+
+export function countLinesFast(str: string): number {
+  if (!str) return 0;
+  let count = 1;
+  let pos = -1;
+  while ((pos = str.indexOf("\n", pos + 1)) !== -1) {
+    count++;
+  }
+  return count;
+}
 
 interface ToolLayoutProps {
   id: string;
@@ -16,6 +26,7 @@ interface ToolLayoutProps {
   inputPlaceholder?: string;
   inputRef?: React.RefObject<HTMLTextAreaElement>;
   inputNode?: React.ReactNode;
+  inputExtraActions?: React.ReactNode;
   outputLabel?: string;
   outputValue?: string;
   outputPlaceholder?: string;
@@ -43,6 +54,7 @@ export const ToolLayout: React.FC<ToolLayoutProps> = ({
   inputPlaceholder,
   inputRef,
   inputNode,
+  inputExtraActions,
   outputLabel,
   outputValue = "",
   outputPlaceholder,
@@ -153,8 +165,8 @@ export const ToolLayout: React.FC<ToolLayoutProps> = ({
     }
   };
 
-  const inputLineCount = inputValue ? inputValue.split("\n").length : 0;
-  const outputLineCount = outputValue ? outputValue.split("\n").length : 0;
+  const inputLineCount = useMemo(() => countLinesFast(inputValue), [inputValue]);
+  const outputLineCount = useMemo(() => countLinesFast(outputValue), [outputValue]);
 
   const outputPane = (
     <div className="flex flex-col rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden shadow-sm flex-1 min-h-[400px]">
@@ -288,6 +300,7 @@ export const ToolLayout: React.FC<ToolLayoutProps> = ({
                 )}
               </div>
               <div className="flex items-center gap-1.5">
+                {inputExtraActions}
                 {onFormatInput && (
                   <button
                     type="button"

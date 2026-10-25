@@ -415,6 +415,8 @@ pub struct FileInfoResult {
     pub line_count: Option<usize>,
 }
 
+pub const MAX_DIFF_FILE_READ_BYTES: usize = 24 * 1024 * 1024; // 24 MB safe IPC payload cap
+
 #[tauri::command]
 pub async fn read_file_for_diff(path: String) -> Result<FileInfoResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -426,19 +428,31 @@ pub async fn read_file_for_diff(path: String) -> Result<FileInfoResult, String> 
             return Err("Path is a directory".to_string());
         }
 
-        let metadata = std::fs::metadata(p).map_err(|e| e.to_string())?;
+        let file = std::fs::File::open(p).map_err(|e| e.to_string())?;
+        let metadata = file.metadata().map_err(|e| e.to_string())?;
         let size = metadata.len();
         let name = p
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| path.clone());
 
-        // Check if binary by reading up to 512 bytes
-        let mut file = std::fs::File::open(p).map_err(|e| e.to_string())?;
-        use std::io::Read;
-        let mut buffer = [0u8; 512];
-        let bytes_read = file.read(&mut buffer).unwrap_or(0);
-        let is_binary = buffer[..bytes_read].contains(&0);
+        if size == 0 {
+            return Ok(FileInfoResult {
+                name,
+                path,
+                size: 0,
+                content: Some(String::new()),
+                is_binary: false,
+                line_count: Some(0),
+            });
+        }
+
+        // Zero-copy mmap for fast binary check, SIMD line counting, and safe slicing
+        let mmap = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| e.to_string())?;
+        let data = &mmap[..];
+
+        let check_len = data.len().min(512);
+        let is_binary = data[..check_len].contains(&0);
 
         if is_binary {
             return Ok(FileInfoResult {
@@ -451,9 +465,25 @@ pub async fn read_file_for_diff(path: String) -> Result<FileInfoResult, String> 
             });
         }
 
-        // Read text
-        let content = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
-        let line_count = content.lines().count();
+        // Fast SIMD newline scan via memchr; also find cutoff offset at HARD_CAP_LINES or MAX_DIFF_FILE_READ_BYTES
+        let max_bytes = data.len().min(MAX_DIFF_FILE_READ_BYTES);
+        let mut line_count = 0usize;
+        let mut cutoff_byte = max_bytes;
+        let mut cap_reached = false;
+
+        for pos in memchr::memchr_iter(b'\n', data) {
+            line_count += 1;
+            if !cap_reached && (line_count >= HARD_CAP_LINES || pos + 1 >= max_bytes) {
+                cutoff_byte = (pos + 1).min(max_bytes);
+                cap_reached = true;
+            }
+        }
+        if !data.ends_with(b"\n") {
+            line_count += 1;
+        }
+
+        let slice_to_read = &data[..cutoff_byte];
+        let content = String::from_utf8_lossy(slice_to_read).into_owned();
 
         Ok(FileInfoResult {
             name,
@@ -462,6 +492,124 @@ pub async fn read_file_for_diff(path: String) -> Result<FileInfoResult, String> 
             content: Some(content),
             is_binary: false,
             line_count: Some(line_count),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderScanEntry {
+    pub name: String,
+    pub relative_path: String,
+    pub full_path: String,
+    pub size: u64,
+    pub is_binary: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderScanResult {
+    pub root_name: String,
+    pub root_path: String,
+    pub files: Vec<FolderScanEntry>,
+}
+
+fn is_ignored_dir_name(name: &str) -> bool {
+    matches!(
+        name,
+        ".git" | "node_modules" | ".DS_Store" | "target" | "dist" | "build" | ".next" | ".Trash"
+    )
+}
+
+fn is_binary_ext(name: &str) -> bool {
+    if let Some(ext) = std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+    {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "bmp" | "ico" | "webp" | "tiff" | "psd" | "raw"
+                | "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx"
+                | "zip" | "tar" | "gz" | "tgz" | "7z" | "rar" | "bz2" | "xz"
+                | "exe" | "dll" | "dylib" | "so" | "bin" | "o" | "a"
+                | "wasm" | "pyc" | "class" | "jar" | "iso" | "dmg"
+                | "mp3" | "wav" | "flac" | "ogg" | "m4a"
+                | "mp4" | "mkv" | "avi" | "mov" | "webm"
+                | "woff" | "woff2" | "ttf" | "eot" | "otf"
+                | "sqlite" | "db"
+        )
+    } else {
+        false
+    }
+}
+
+#[tauri::command]
+pub async fn pick_folder_for_diff() -> Result<Option<String>, String> {
+    let folder = rfd::AsyncFileDialog::new().pick_folder().await;
+    Ok(folder.map(|f| f.path().to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+pub async fn scan_folder_for_diff(path: String) -> Result<FolderScanResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = std::path::Path::new(&path);
+        if !root.exists() || !root.is_dir() {
+            return Err("Invalid directory path".to_string());
+        }
+
+        let root_name = root
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.clone());
+
+        let mut files = Vec::with_capacity(512);
+        let mut stack = vec![root.to_path_buf()];
+
+        while let Some(dir) = stack.pop() {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+
+            for entry in entries.flatten() {
+                let file_name = entry.file_name().to_string_lossy().to_string();
+                if file_name == ".DS_Store" || is_ignored_dir_name(&file_name) {
+                    continue;
+                }
+
+                let file_type = match entry.file_type() {
+                    Ok(ft) => ft,
+                    Err(_) => continue,
+                };
+
+                let entry_path = entry.path();
+                if file_type.is_dir() {
+                    stack.push(entry_path);
+                } else if file_type.is_file() {
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    let rel = entry_path
+                        .strip_prefix(root)
+                        .unwrap_or(&entry_path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let is_binary = is_binary_ext(&file_name);
+                    files.push(FolderScanEntry {
+                        name: file_name,
+                        relative_path: rel,
+                        full_path: entry_path.to_string_lossy().to_string(),
+                        size,
+                        is_binary,
+                    });
+                }
+            }
+        }
+
+        Ok(FolderScanResult {
+            root_name,
+            root_path: path,
+            files,
         })
     })
     .await

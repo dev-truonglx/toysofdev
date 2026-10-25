@@ -1,5 +1,6 @@
-import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
+import React, { useState, useEffect, useMemo, useRef, useCallback, useDeferredValue } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   FolderSync,
   Folder,
@@ -22,7 +23,7 @@ import {
   AlertCircle,
   Loader2,
 } from "lucide-react";
-import { ToolLayout } from "../../components/common/ToolLayout";
+import { ToolLayout, countLinesFast } from "../../components/common/ToolLayout";
 import { useTranslation } from "../../i18n";
 import {
   computeDiff,
@@ -30,13 +31,18 @@ import {
   AlignedRow,
   DiffSegment,
   DiffOptions,
-  splitLines,
   isBinaryFileName,
   isBinaryBuffer,
 } from "../text-diff/diffEngine";
 
 const ROW_HEIGHT = 24; // Fixed 24px height per row
 const OVERSCAN = 15; // Extra rows rendered above and below viewport
+const MAX_SAFE_FILE_BYTES = 24 * 1024 * 1024; // 24 MB safe single-file read guardrail
+const MAX_CONTENT_CACHE_ITEMS = 10; // Bound folder file content cache to prevent memory bloat
+
+function isTauriEnv(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
 
 export interface FileItem {
   name: string;
@@ -144,8 +150,25 @@ export const FileFolderDiffComparer: React.FC = () => {
   const fileBInputRef = useRef<HTMLInputElement>(null);
   const folderAInputRef = useRef<HTMLInputElement>(null);
   const folderBInputRef = useRef<HTMLInputElement>(null);
+  const folderListScrollRef = useRef<HTMLDivElement>(null);
   const leftCardRef = useRef<HTMLDivElement>(null);
   const rightCardRef = useRef<HTMLDivElement>(null);
+  const contentCacheRef = useRef<
+    Map<string, { content?: string; lineCount?: number; isBinary: boolean }>
+  >(new Map());
+
+  const cacheSet = useCallback(
+    (key: string, entry: { content?: string; lineCount?: number; isBinary: boolean }) => {
+      const cache = contentCacheRef.current;
+      if (cache.has(key)) cache.delete(key);
+      cache.set(key, entry);
+      if (cache.size > MAX_CONTENT_CACHE_ITEMS) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey !== undefined) cache.delete(oldestKey);
+      }
+    },
+    [],
+  );
 
   // Helper to load file via Tauri Rust command (when dropped natively or by path)
   const loadFileFromPath = async (path: string): Promise<FileItem | null> => {
@@ -173,7 +196,7 @@ export const FileFolderDiffComparer: React.FC = () => {
     }
   };
 
-  // Helper: Read file metadata and check binary
+  // Helper: Read file metadata and check binary (fast slice read + zero-allocation line count)
   const createFileItem = async (file: File, customPath?: string, eagerText = false): Promise<FileItem> => {
     let isBinary = isBinaryFileName(file.name);
     let content: string | undefined = undefined;
@@ -192,8 +215,9 @@ export const FileFolderDiffComparer: React.FC = () => {
 
     if (eagerText && !isBinary) {
       try {
-        content = await file.text();
-        lineCount = splitLines(content).length;
+        const blobToRead = file.size > MAX_SAFE_FILE_BYTES ? file.slice(0, MAX_SAFE_FILE_BYTES) : file;
+        content = await blobToRead.text();
+        lineCount = countLinesFast(content);
       } catch (err) {
         console.error("Failed to read text:", err);
         isBinary = true;
@@ -211,35 +235,64 @@ export const FileFolderDiffComparer: React.FC = () => {
     };
   };
 
-  // Helper: Lazily load text content on-demand
-  const ensureContent = useCallback(async (item: FileItem | null | undefined): Promise<FileItem | null> => {
-    if (!item) return null;
-    if (item.content !== undefined || item.isBinary) return item;
+  // Helper: Lazily load text content on-demand with bounded LRU cache
+  const ensureContent = useCallback(
+    async (item: FileItem | null | undefined): Promise<FileItem | null> => {
+      if (!item) return null;
+      if (item.content !== undefined || item.isBinary) return item;
 
-    if (item.rawFile) {
-      try {
-        const slice = await item.rawFile.slice(0, 512).arrayBuffer();
-        if (isBinaryBuffer(new Uint8Array(slice))) {
-          item.isBinary = true;
+      const cacheKey = item.rawFile
+        ? `raw:${item.path}:${item.size}:${item.rawFile.lastModified}`
+        : `path:${item.path}:${item.size}`;
+
+      const cached = contentCacheRef.current.get(cacheKey);
+      if (cached) {
+        // Refresh LRU order
+        cacheSet(cacheKey, cached);
+        return {
+          ...item,
+          content: cached.content,
+          lineCount: cached.lineCount,
+          isBinary: cached.isBinary,
+        };
+      }
+
+      if (item.rawFile) {
+        try {
+          const slice = await item.rawFile.slice(0, 512).arrayBuffer();
+          if (isBinaryBuffer(new Uint8Array(slice))) {
+            cacheSet(cacheKey, { isBinary: true });
+            return { ...item, isBinary: true };
+          }
+
+          const blobToRead =
+            item.rawFile.size > MAX_SAFE_FILE_BYTES
+              ? item.rawFile.slice(0, MAX_SAFE_FILE_BYTES)
+              : item.rawFile;
+          const text = await blobToRead.text();
+          const lineCount = countLinesFast(text);
+          cacheSet(cacheKey, { content: text, lineCount, isBinary: false });
+          return { ...item, content: text, lineCount, isBinary: false };
+        } catch (err) {
+          console.error("Failed to load file text:", err);
+          cacheSet(cacheKey, { isBinary: true });
           return { ...item, isBinary: true };
         }
-
-        const text = await item.rawFile.text();
-        const lines = splitLines(text);
-        item.content = text;
-        item.lineCount = lines.length;
-        return { ...item, content: text, lineCount: lines.length };
-      } catch (err) {
-        console.error("Failed to load file text:", err);
-        item.isBinary = true;
-        return { ...item, isBinary: true };
+      } else if (item.path) {
+        const loaded = await loadFileFromPath(item.path);
+        if (loaded) {
+          cacheSet(cacheKey, {
+            content: loaded.content,
+            lineCount: loaded.lineCount,
+            isBinary: Boolean(loaded.isBinary),
+          });
+          return loaded;
+        }
       }
-    } else if (item.path) {
-      const loaded = await loadFileFromPath(item.path);
-      if (loaded) return loaded;
-    }
-    return item;
-  }, []);
+      return item;
+    },
+    [cacheSet],
+  );
 
   const fileARef = useRef<FileItem | null>(null);
   const fileBRef = useRef<FileItem | null>(null);
@@ -425,14 +478,14 @@ export const FileFolderDiffComparer: React.FC = () => {
     if (droppedFiles.length === 0) return;
 
     if (droppedFiles.length >= 2) {
-      const itemA = await createFileItem(droppedFiles[0], undefined, true);
-      const itemB = await createFileItem(droppedFiles[1], undefined, true);
+      const itemA = await createFileItem(droppedFiles[0], undefined, false);
+      const itemB = await createFileItem(droppedFiles[1], undefined, false);
       setFileA(itemA);
       setFileB(itemB);
       return;
     }
 
-    const item = await createFileItem(droppedFiles[0], undefined, true);
+    const item = await createFileItem(droppedFiles[0], undefined, false);
     if (targetSide === "left") setFileA(item);
     else setFileB(item);
   };
@@ -449,12 +502,12 @@ export const FileFolderDiffComparer: React.FC = () => {
     if (droppedFiles.length === 0) return;
 
     if (droppedFiles.length >= 2) {
-      const itemA = await createFileItem(droppedFiles[0], undefined, true);
-      const itemB = await createFileItem(droppedFiles[1], undefined, true);
+      const itemA = await createFileItem(droppedFiles[0], undefined, false);
+      const itemB = await createFileItem(droppedFiles[1], undefined, false);
       setFileA(itemA);
       setFileB(itemB);
     } else {
-      const item = await createFileItem(droppedFiles[0], undefined, true);
+      const item = await createFileItem(droppedFiles[0], undefined, false);
       // Dropped on result pane or outside cards:
       // Prioritize File A (Original); if File A already has a file, populate File B (Modified)
       if (!fileARef.current) {
@@ -468,11 +521,13 @@ export const FileFolderDiffComparer: React.FC = () => {
   // Reload file from rawFile or disk path
   const handleReloadFile = async (side: "left" | "right") => {
     const target = side === "left" ? fileA : fileB;
-    if (target?.rawFile) {
+    if (!target) return;
+    contentCacheRef.current.clear();
+    if (target.rawFile) {
       const updated = await createFileItem(target.rawFile, target.path, true);
       if (side === "left") setFileA(updated);
       else setFileB(updated);
-    } else if (target?.path) {
+    } else if (target.path) {
       const updated = await loadFileFromPath(target.path);
       if (updated) {
         if (side === "left") setFileA(updated);
@@ -495,6 +550,53 @@ export const FileFolderDiffComparer: React.FC = () => {
     setCurrentDiffIndex(-1);
   };
 
+  // Native Tauri folder picker & fast OS-level scanner (skips node_modules/.git without enumerating blobs)
+  const handleBrowseFolder = async (side: "A" | "B") => {
+    if (isTauriEnv()) {
+      try {
+        const pickedPath = await invoke<string | null>("pick_folder_for_diff");
+        if (!pickedPath) return;
+
+        const scanRes = await invoke<{
+          rootName: string;
+          rootPath: string;
+          files: {
+            name: string;
+            relativePath: string;
+            fullPath: string;
+            size: number;
+            isBinary: boolean;
+          }[];
+        }>("scan_folder_for_diff", { path: pickedPath });
+
+        const fileMap = new Map<string, FileItem>();
+        for (let i = 0; i < scanRes.files.length; i++) {
+          const entry = scanRes.files[i];
+          fileMap.set(entry.relativePath, {
+            name: entry.name,
+            path: entry.fullPath,
+            size: entry.size,
+            isBinary: entry.isBinary,
+          });
+        }
+
+        if (side === "A") {
+          setFolderAName(scanRes.rootName || "Thư mục A");
+          setFolderAFiles(fileMap);
+        } else {
+          setFolderBName(scanRes.rootName || "Thư mục B");
+          setFolderBFiles(fileMap);
+        }
+        return;
+      } catch (err) {
+        console.warn("Native folder scan failed, falling back to input:", err);
+      }
+    }
+
+    if (side === "A") folderAInputRef.current?.click();
+    else folderBInputRef.current?.click();
+  };
+
   // Fast metadata-only folder scanner (LAZY LOADING)
   const processFolderFiles = async (files: FileList | null, side: "A" | "B") => {
     if (!files || files.length === 0) return;
@@ -505,19 +607,21 @@ export const FileFolderDiffComparer: React.FC = () => {
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
       const relPath = file.webkitRelativePath || file.name;
-      const parts = relPath.split("/");
+      const slashIdx = relPath.indexOf("/");
 
-      if (parts.length > 1 && !rootDirName) {
-        rootDirName = parts[0];
+      if (slashIdx !== -1 && !rootDirName) {
+        rootDirName = relPath.slice(0, slashIdx);
       }
 
-      const normalizedPath = parts.length > 1 ? parts.slice(1).join("/") : relPath;
+      const normalizedPath = slashIdx !== -1 ? relPath.slice(slashIdx + 1) : relPath;
 
       // Filter out typical system / git junk files
       if (
         normalizedPath.includes(".git/") ||
         normalizedPath.includes(".DS_Store") ||
-        normalizedPath.includes("node_modules/")
+        normalizedPath.includes("node_modules/") ||
+        normalizedPath.includes("target/") ||
+        normalizedPath.includes("dist/")
       ) {
         continue;
       }
@@ -601,18 +705,29 @@ export const FileFolderDiffComparer: React.FC = () => {
     return { added, deleted, modified, unchanged, total: folderComparisonList.length };
   }, [folderComparisonList]);
 
+  const deferredFolderSearch = useDeferredValue(folderSearch);
+
   // Filtered folder comparison items
   const filteredFolderItems = useMemo(() => {
+    const q = deferredFolderSearch.toLowerCase().trim();
     return folderComparisonList.filter((item) => {
       if (folderStatusFilter !== "all" && item.status !== folderStatusFilter) {
         return false;
       }
-      if (folderSearch.trim()) {
-        return item.relativePath.toLowerCase().includes(folderSearch.toLowerCase().trim());
+      if (q) {
+        return item.relativePath.toLowerCase().includes(q);
       }
       return true;
     });
-  }, [folderComparisonList, folderStatusFilter, folderSearch]);
+  }, [folderComparisonList, folderStatusFilter, deferredFolderSearch]);
+
+  // Virtualizer for Folder File List Sidebar (renders 50,000+ files smoothly)
+  const folderVirtualizer = useVirtualizer({
+    count: filteredFolderItems.length,
+    getScrollElement: () => folderListScrollRef.current,
+    estimateSize: () => 33,
+    overscan: 20,
+  });
 
   // Automatically select the first modified / added / deleted file when list loads
   useEffect(() => {
@@ -845,7 +960,7 @@ export const FileFolderDiffComparer: React.FC = () => {
     return max;
   }, [unifiedLines]);
 
-  // Draw Canvas Minimap
+  // Draw Canvas Minimap (Pixel-bucketed to prevent 50,000+ redundant fillRect calls)
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || totalItems === 0) return;
@@ -858,41 +973,63 @@ export const FileFolderDiffComparer: React.FC = () => {
     ctx.clearRect(0, 0, canvasWidth, canvasHeight);
 
     const scale = canvasHeight / totalItems;
+    const h = Math.max(1.5, scale);
 
     if (viewMode === "split") {
+      let lastModY = -1;
+      let lastDelY = -1;
+      let lastAddY = -1;
+
       for (let i = 0; i < alignedRows.length; i++) {
         const row = alignedRows[i];
         if (!row.isChanged) continue;
 
         const y = i * scale;
-        const h = Math.max(1.5, scale);
+        const bucketY = Math.floor(y);
 
         const isDel = !row.left.isSpacer && row.right.isSpacer;
         const isAdd = row.left.isSpacer && !row.right.isSpacer;
         const isMod = !row.left.isSpacer && !row.right.isSpacer;
 
         if (isMod) {
+          if (bucketY === lastModY) continue;
+          lastModY = bucketY;
           ctx.fillStyle = "#f87171";
           ctx.fillRect(0, y, canvasWidth / 2, h);
           ctx.fillStyle = "#2dd4bf";
           ctx.fillRect(canvasWidth / 2, y, canvasWidth / 2, h);
         } else if (isDel) {
+          if (bucketY === lastDelY) continue;
+          lastDelY = bucketY;
           ctx.fillStyle = "#f87171";
           ctx.fillRect(0, y, canvasWidth, h);
         } else if (isAdd) {
+          if (bucketY === lastAddY) continue;
+          lastAddY = bucketY;
           ctx.fillStyle = "#2dd4bf";
           ctx.fillRect(0, y, canvasWidth, h);
         }
       }
     } else {
+      let lastDelY = -1;
+      let lastAddY = -1;
+
       for (let i = 0; i < unifiedLines.length; i++) {
         const line = unifiedLines[i];
         if (line.type === "equal") continue;
 
         const y = i * scale;
-        const h = Math.max(1.5, scale);
+        const bucketY = Math.floor(y);
 
-        ctx.fillStyle = line.type === "delete" ? "#f87171" : "#2dd4bf";
+        if (line.type === "delete") {
+          if (bucketY === lastDelY) continue;
+          lastDelY = bucketY;
+          ctx.fillStyle = "#f87171";
+        } else {
+          if (bucketY === lastAddY) continue;
+          lastAddY = bucketY;
+          ctx.fillStyle = "#2dd4bf";
+        }
         ctx.fillRect(0, y, canvasWidth, h);
       }
     }
@@ -1147,7 +1284,7 @@ export const FileFolderDiffComparer: React.FC = () => {
             className="hidden"
             onChange={async (e) => {
               if (e.target.files && e.target.files[0]) {
-                const item = await createFileItem(e.target.files[0], undefined, true);
+                const item = await createFileItem(e.target.files[0], undefined, false);
                 setFileA(item);
               }
             }}
@@ -1158,7 +1295,7 @@ export const FileFolderDiffComparer: React.FC = () => {
             className="hidden"
             onChange={async (e) => {
               if (e.target.files && e.target.files[0]) {
-                const item = await createFileItem(e.target.files[0], undefined, true);
+                const item = await createFileItem(e.target.files[0], undefined, false);
                 setFileB(item);
               }
             }}
@@ -1402,7 +1539,7 @@ export const FileFolderDiffComparer: React.FC = () => {
                     {folderAFiles.size} files
                   </span>
                   <button
-                    onClick={() => folderAInputRef.current?.click()}
+                    onClick={() => handleBrowseFolder("A")}
                     className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition-colors"
                   >
                     <FolderOpen className="w-3.5 h-3.5" />
@@ -1429,7 +1566,7 @@ export const FileFolderDiffComparer: React.FC = () => {
                     {folderBFiles.size} files
                   </span>
                   <button
-                    onClick={() => folderBInputRef.current?.click()}
+                    onClick={() => handleBrowseFolder("B")}
                     className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition-colors"
                   >
                     <FolderOpen className="w-3.5 h-3.5" />
@@ -1506,64 +1643,85 @@ export const FileFolderDiffComparer: React.FC = () => {
                 </div>
 
                 {/* File List */}
-                <div className="flex-1 overflow-auto divide-y divide-slate-100 dark:divide-slate-800 py-1">
+                <div
+                  ref={folderListScrollRef}
+                  className="flex-1 overflow-auto py-1"
+                >
                   {filteredFolderItems.length === 0 ? (
                     <div className="p-4 text-center text-xs text-slate-400">
                       {folderStats.total === 0 ? "Chưa có file nào để hiển thị" : "Không tìm thấy file phù hợp"}
                     </div>
                   ) : (
-                    filteredFolderItems.map((item) => {
-                      const isSelected = item.relativePath === selectedRelativePath;
-                      let badge = null;
+                    <div
+                      style={{
+                        height: `${folderVirtualizer.getTotalSize()}px`,
+                        width: "100%",
+                        position: "relative",
+                      }}
+                    >
+                      {folderVirtualizer.getVirtualItems().map((virtualRow) => {
+                        const item = filteredFolderItems[virtualRow.index];
+                        if (!item) return null;
+                        const isSelected = item.relativePath === selectedRelativePath;
+                        let badge = null;
 
-                      if (item.status === "modified") {
-                        badge = (
-                          <span className="w-4 h-4 rounded-full bg-amber-100 dark:bg-amber-950/80 text-amber-600 dark:text-amber-400 font-bold text-[10px] flex items-center justify-center shrink-0">
-                            M
-                          </span>
-                        );
-                      } else if (item.status === "added") {
-                        badge = (
-                          <span className="w-4 h-4 rounded-full bg-teal-100 dark:bg-teal-950/80 text-teal-600 dark:text-teal-400 font-bold text-[10px] flex items-center justify-center shrink-0">
-                            A
-                          </span>
-                        );
-                      } else if (item.status === "deleted") {
-                        badge = (
-                          <span className="w-4 h-4 rounded-full bg-rose-100 dark:bg-rose-950/80 text-rose-600 dark:text-rose-400 font-bold text-[10px] flex items-center justify-center shrink-0">
-                            D
-                          </span>
-                        );
-                      } else {
-                        badge = (
-                          <span className="w-4 h-4 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-400 font-bold text-[10px] flex items-center justify-center shrink-0">
-                            =
-                          </span>
-                        );
-                      }
+                        if (item.status === "modified") {
+                          badge = (
+                            <span className="w-4 h-4 rounded-full bg-amber-100 dark:bg-amber-950/80 text-amber-600 dark:text-amber-400 font-bold text-[10px] flex items-center justify-center shrink-0">
+                              M
+                            </span>
+                          );
+                        } else if (item.status === "added") {
+                          badge = (
+                            <span className="w-4 h-4 rounded-full bg-teal-100 dark:bg-teal-950/80 text-teal-600 dark:text-teal-400 font-bold text-[10px] flex items-center justify-center shrink-0">
+                              A
+                            </span>
+                          );
+                        } else if (item.status === "deleted") {
+                          badge = (
+                            <span className="w-4 h-4 rounded-full bg-rose-100 dark:bg-rose-950/80 text-rose-600 dark:text-rose-400 font-bold text-[10px] flex items-center justify-center shrink-0">
+                              D
+                            </span>
+                          );
+                        } else {
+                          badge = (
+                            <span className="w-4 h-4 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-400 font-bold text-[10px] flex items-center justify-center shrink-0">
+                              =
+                            </span>
+                          );
+                        }
 
-                      return (
-                        <div
-                          key={item.relativePath}
-                          onClick={() => setSelectedRelativePath(item.relativePath)}
-                          className={`flex items-center justify-between px-3 py-2 cursor-pointer text-xs transition-colors ${
-                            isSelected
-                              ? "bg-indigo-50/80 dark:bg-indigo-950/40 text-indigo-900 dark:text-indigo-200 font-medium"
-                              : "hover:bg-slate-100/60 dark:hover:bg-slate-800/40 text-slate-700 dark:text-slate-300"
-                          }`}
-                        >
-                          <div className="flex items-center gap-2 min-w-0 pr-2">
-                            {item.isBinary ? (
-                              <Binary className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                            ) : (
-                              <File className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                            )}
-                            <span className="truncate font-mono text-[11px]">{item.relativePath}</span>
+                        return (
+                          <div
+                            key={item.relativePath}
+                            style={{
+                              position: "absolute",
+                              top: 0,
+                              left: 0,
+                              width: "100%",
+                              height: `${virtualRow.size}px`,
+                              transform: `translateY(${virtualRow.start}px)`,
+                            }}
+                            onClick={() => setSelectedRelativePath(item.relativePath)}
+                            className={`flex items-center justify-between px-3 border-b border-slate-100 dark:border-slate-800 cursor-pointer text-xs transition-colors ${
+                              isSelected
+                                ? "bg-indigo-50/80 dark:bg-indigo-950/40 text-indigo-900 dark:text-indigo-200 font-medium"
+                                : "hover:bg-slate-100/60 dark:hover:bg-slate-800/40 text-slate-700 dark:text-slate-300"
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0 pr-2">
+                              {item.isBinary ? (
+                                <Binary className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                              ) : (
+                                <File className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                              )}
+                              <span className="truncate font-mono text-[11px]">{item.relativePath}</span>
+                            </div>
+                            {badge}
                           </div>
-                          {badge}
-                        </div>
-                      );
-                    })
+                        );
+                      })}
+                    </div>
                   )}
                 </div>
               </div>

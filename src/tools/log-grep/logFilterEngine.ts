@@ -165,6 +165,9 @@ export function escapeRegex(string: string): string {
   return string.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+let cachedSourceRef: string | null = null;
+let cachedRawLines: string[] = [];
+
 export function filterLogLines(source: string, options: FilterOptions): FilterResult {
   const startTime = performance.now();
 
@@ -178,8 +181,12 @@ export function filterLogLines(source: string, options: FilterOptions): FilterRe
     };
   }
 
-  // Split lines while preserving actual line count
-  const rawLines = source.split(/\r\n|\r|\n/);
+  // Split lines while preserving actual line count (cached by reference)
+  if (source !== cachedSourceRef) {
+    cachedSourceRef = source;
+    cachedRawLines = source.split(/\r\n|\r|\n/);
+  }
+  const rawLines = cachedRawLines;
   const totalSourceLines = rawLines.length;
 
   const trimmedPattern = options.pattern.trim();
