@@ -294,6 +294,23 @@ export interface TranslationSchema {
     largeFileWarning: string;
     truncatedWarning: string;
     compareAllAnyway: string;
+    modeLine: string;
+    modeSet: string;
+    sortLines: string;
+    optTrim: string;
+    optIgnoreEmpty: string;
+    optIgnoreCase: string;
+    onlyInA: string;
+    onlyInB: string;
+    inBoth: string;
+    missingInB: string;
+    extraInB: string;
+    duplicatesIn: string;
+    times: string;
+    setStats: string;
+    nothingHere: string;
+    expand: string;
+    collapse: string;
   };
   dummyFile: {
     title: string;

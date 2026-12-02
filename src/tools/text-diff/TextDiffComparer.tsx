@@ -6,6 +6,8 @@ import {
   Trash2,
   Check,
   ArrowLeftRight,
+  ArrowDownAZ,
+  ListChecks,
   ChevronDown,
   ChevronUp,
   Columns,
@@ -18,6 +20,8 @@ import {
 import { ToolLayout } from "../../components/common/ToolLayout";
 import { useTranslation } from "../../i18n";
 import { computeDiff, AlignedRow, DiffSegment, splitLines } from "./diffEngine";
+import { SetCompareResult } from "./SetCompareResult";
+import { sortLinesText } from "./setCompare";
 
 const ROW_HEIGHT = 24; // Fixed 24px height per row
 const OVERSCAN = 15; // Extra rows rendered above and below viewport
@@ -36,6 +40,7 @@ export const TextDiffComparer: React.FC = () => {
   const [oldText, setOldText] = useState("");
   const [newText, setNewText] = useState("");
   const [viewMode, setViewMode] = useState<"split" | "unified">("split");
+  const [compareMode, setCompareMode] = useState<"line" | "set">("line");
   const [showInputs, setShowInputs] = useState(true);
   const [copiedSide, setCopiedSide] = useState<"left" | "right" | null>(null);
 
@@ -386,7 +391,31 @@ export const TextDiffComparer: React.FC = () => {
   const config = (
     <div className="flex flex-wrap items-center justify-between gap-2 w-full">
       <div className="flex items-center gap-2">
+        {/* Compare Mode Toggle: line diff vs set compare */}
+        <div className="flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+          {(
+            [
+              { id: "line", label: t.diff.modeLine, Icon: GitCompare },
+              { id: "set", label: t.diff.modeSet, Icon: ListChecks },
+            ] as const
+          ).map(({ id, label, Icon }) => (
+            <button
+              key={id}
+              onClick={() => setCompareMode(id)}
+              className={`flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded-md transition-all ${
+                compareMode === id
+                  ? "bg-white dark:bg-slate-700 text-indigo-600 dark:text-indigo-300 shadow-xs"
+                  : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              <span>{label}</span>
+            </button>
+          ))}
+        </div>
+
         {/* View Mode Toggle */}
+        {compareMode === "line" && (
         <div className="flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
           <button
             onClick={() => setViewMode("split")}
@@ -411,6 +440,7 @@ export const TextDiffComparer: React.FC = () => {
             <span>{t.diff.unified}</span>
           </button>
         </div>
+        )}
 
         {/* Swap button */}
         <button
@@ -529,6 +559,15 @@ export const TextDiffComparer: React.FC = () => {
                   </div>
                   <div className="flex items-center gap-1">
                     <button
+                      onClick={() => setOldText(sortLinesText(oldText))}
+                      disabled={!oldText}
+                      tabIndex={-1}
+                      className="flex items-center gap-1 px-1.5 py-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-700/80 text-slate-600 dark:text-slate-300 transition-colors disabled:opacity-30"
+                      title={t.diff.sortLines}
+                    >
+                      <ArrowDownAZ className="w-3.5 h-3.5" />
+                    </button>
+                    <button
                       onClick={() => pasteText(setOldText)}
                       tabIndex={-1}
                       className="p-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-700/80 text-slate-600 dark:text-slate-300 transition-colors"
@@ -602,6 +641,15 @@ export const TextDiffComparer: React.FC = () => {
                   </div>
                   <div className="flex items-center gap-1">
                     <button
+                      onClick={() => setNewText(sortLinesText(newText))}
+                      disabled={!newText}
+                      tabIndex={-1}
+                      className="flex items-center gap-1 px-1.5 py-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-700/80 text-slate-600 dark:text-slate-300 transition-colors disabled:opacity-30"
+                      title={t.diff.sortLines}
+                    >
+                      <ArrowDownAZ className="w-3.5 h-3.5" />
+                    </button>
+                    <button
                       onClick={() => pasteText(setNewText)}
                       tabIndex={-1}
                       className="p-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-700/80 text-slate-600 dark:text-slate-300 transition-colors"
@@ -664,7 +712,10 @@ export const TextDiffComparer: React.FC = () => {
             </div>
           )}
 
-          {/* 2. VIRTUALIZED DIFF RESULTS CONTAINER */}
+          {/* 2. RESULTS */}
+          {compareMode === "set" ? (
+            <SetCompareResult textA={oldText} textB={newText} />
+          ) : (
           <div className="flex flex-col flex-1 min-h-[380px] rounded-xl border border-slate-300/80 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden shadow-xs">
             {/* Diff Results Sub-Header with Legend */}
             <div className="flex flex-wrap items-center justify-between px-3.5 py-2 bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-xs shrink-0">
@@ -948,6 +999,7 @@ export const TextDiffComparer: React.FC = () => {
               </div>
             )}
           </div>
+          )}
         </div>
       }
     />
